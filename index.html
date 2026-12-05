@@ -544,5 +544,144 @@
         });
       }
     </script>
+    <script>
+      let currentActor = null;
+
+      function escapeTableValue(value){
+        return String(value == null ? '' : value).replace(/[&<>'"]/g, function(char){
+          return {'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;', '"':'&quot;'}[char];
+        });
+      }
+
+      function hidePanels(){
+        ['agent-payroll-panel','caretaker-ledger-panel','analytics-panel'].forEach(function(id){
+          const panel = document.getElementById(id);
+          if (panel) panel.style.display = 'none';
+        });
+      }
+
+      function showPanel(panelId){
+        hidePanels();
+        const mainGrid = document.querySelector('.grid');
+        if (mainGrid) mainGrid.style.display = 'none';
+        const panel = document.getElementById(panelId);
+        if (panel) panel.style.display = 'block';
+      }
+
+      async function loadSimpleTable(endpoint, containerId, messageId, rowsKey, columns){
+        const container = document.getElementById(containerId);
+        const message = document.getElementById(messageId);
+        if (!container || !message) return;
+        if (!currentActor) currentActor = await whoamiStoredActor();
+        if (!currentActor) return;
+        const credentials = getStoredCredentials();
+        if (!credentials) return;
+        message.textContent = 'Loading...';
+        container.innerHTML = '';
+        try{
+          const response = await fetch(API_BASE + endpoint, { headers: { 'Authorization': authHeader(credentials.username, credentials.password) } });
+          const data = await response.json().catch(function(){ return {}; });
+          if (!response.ok) throw new Error(data.detail || 'Unable to load data');
+          const rows = data[rowsKey] || [];
+          message.textContent = 'Loaded ' + rows.length + ' row' + (rows.length === 1 ? '' : 's');
+          if (!rows.length){ container.textContent = 'No entries found.'; return; }
+          let html = '<table class="w-full text-sm"><thead><tr class="text-left text-slate-600">';
+          columns.forEach(function(column){ html += '<th class="p-2">' + escapeTableValue(column.label) + '</th>'; });
+          html += '</tr></thead><tbody>';
+          rows.forEach(function(row){
+            html += '<tr class="border-t">';
+            columns.forEach(function(column){ html += '<td class="p-2">' + escapeTableValue(row[column.key]) + '</td>'; });
+            html += '</tr>';
+          });
+          html += '</tbody></table>';
+          container.innerHTML = html;
+        }catch(error){ message.textContent = error.message || 'Unable to load data'; }
+      }
+
+      function getStoredCredentials(){
+        try{ return JSON.parse(sessionStorage.getItem('lakeview_auth') || 'null'); }catch(error){ return null; }
+      }
+
+      async function whoamiStoredActor(){
+        const credentials = getStoredCredentials();
+        if (!credentials) return null;
+        try{ return await whoami(credentials.username, credentials.password); }catch(error){ return null; }
+      }
+
+      function setupRoles(actor){
+        currentActor = actor;
+        const isAdmin = actor && actor.type === 'admin';
+        const isAgent = actor && actor.is_agent;
+        const payroll = document.getElementById('nav-agent-payroll');
+        const caretaker = document.getElementById('nav-caretaker-ledger');
+        const analytics = document.getElementById('nav-analytics');
+        if (payroll) payroll.style.display = (isAdmin || isAgent) ? '' : 'none';
+        if (caretaker) caretaker.style.display = isAdmin ? '' : 'none';
+        if (analytics) analytics.style.display = isAdmin ? '' : 'none';
+      }
+
+      if (loginForm){
+        loginForm.addEventListener('submit', function(){
+          setTimeout(function(){
+            whoamiStoredActor().then(function(actor){ if (actor) setupRoles(actor); });
+          },100);
+        });
+      }
+
+      const navPayroll = document.getElementById('nav-agent-payroll');
+      if (navPayroll){
+        navPayroll.addEventListener('click', function(event){
+          event.preventDefault();
+          showPanel('agent-payroll-panel');
+          loadSimpleTable('/api/agent_payroll','payroll-table-container','payroll-message','payroll',[
+            {key:'agent_name',label:'Agent'}, {key:'check_in',label:'Check-in'}, {key:'unit_id',label:'Unit'}, {key:'agent_commission',label:'Commission'}, {key:'status',label:'Status'}
+          ]);
+        });
+      }
+
+      const navCaretaker = document.getElementById('nav-caretaker-ledger');
+      if (navCaretaker){
+        navCaretaker.addEventListener('click', function(event){
+          event.preventDefault();
+          showPanel('caretaker-ledger-panel');
+          loadSimpleTable('/api/caretaker_ledger','caretaker-table-container','caretaker-message','caretaker_ledger',[
+            {key:'caretaker',label:'Caretaker'}, {key:'check_in',label:'Check-in'}, {key:'unit_id',label:'Unit'}, {key:'cleaning_fee',label:'Cleaning Fee'}, {key:'status',label:'Status'}
+          ]);
+        });
+      }
+
+      const navAnalytics = document.getElementById('nav-analytics');
+      if (navAnalytics){
+        navAnalytics.addEventListener('click', function(event){
+          event.preventEvent?.();
+          event.preventDefault();
+          showPanel('analytics-panel');
+          const container = document.getElementById('analytics-chart-container');
+          const message = document.getElementById('analytics-message');
+          const credentials = getStoredCredentials();
+          if (!container || !message || !credentials) return;
+          message.textContent = 'Loading...';
+          container.innerHTML = '';
+          fetch(API_BASE + '/api/analytics', { headers: { 'Authorization': authHeader(credentials.username, credentials.password) } })
+            .then(function(response){ return response.json().then(function(data){ return {response:response,data:data}; }); })
+            .then(function(result){
+              if (!result.response.ok){ message.textContent = result.data.detail || 'Unable to load analytics'; return; }
+              const analytics = result.data.analytics || {};
+              const monthly = analytics.monthly || [];
+              message.textContent = 'Loaded ' + monthly.length + ' month(s)';
+              let html = '<table class="w-full text-sm"><thead><tr class="text-left text-slate-600"><th class="p-2">Month</th><th class="p-2">Bookings</th><th class="p-2">Gross</th><th class="p-2">Net</th></tr></thead><tbody>';
+              monthly.forEach(function(row){ html += '<tr class="border-t"><td class="p-2">' + escapeTableValue(row.month) + '</td><td class="p-2">' + escapeTableValue(row.bookings) + '</td><td class="p-2">₱' + escapeTableValue(row.gross_revenue) + '</td><td class="p-2">₱' + escapeTableValue(row.owner_net) + '</td></tr>'; });
+              html += '</tbody></table>';
+              container.innerHTML = html;
+            })
+            .catch(function(){ message.textContent = 'Unable to load analytics'; });
+        });
+      }
+
+      (async function restoreRoles(){
+        const actor = await whoamiStoredActor();
+        if (actor) setupRoles(actor);
+      })();
+    </script>
   </body>
 </html>
