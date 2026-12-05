@@ -277,6 +277,21 @@
               <div id="payroll-attendance-message" class="mt-2 text-sm text-slate-600"></div>
               <div id="payroll-attendance-list" class="mt-2 overflow-auto"></div>
             </div>
+
+            <div id="payroll-earnings-summary" class="mb-4 grid gap-3 sm:grid-cols-3">
+              <div class="rounded-lg border border-slate-200 bg-white p-3">
+                <p class="text-xs font-medium uppercase text-slate-500">Booking Commission</p>
+                <p id="payroll-booking-earnings" class="mt-1 text-xl font-semibold text-slate-900">₱0.00</p>
+              </div>
+              <div class="rounded-lg border border-emerald-200 bg-emerald-50 p-3">
+                <p class="text-xs font-medium uppercase text-emerald-700">Attendance Earned</p>
+                <p id="payroll-attendance-earnings" class="mt-1 text-xl font-semibold text-emerald-900">₱0.00</p>
+              </div>
+              <div class="rounded-lg border border-blue-200 bg-blue-50 p-3">
+                <p class="text-xs font-medium uppercase text-blue-700">Total Received</p>
+                <p id="payroll-total-earnings" class="mt-1 text-xl font-semibold text-blue-900">₱0.00</p>
+              </div>
+            </div>
      </div>
         </div>
         <div id="caretaker-ledger-panel" style="display:none; margin-top:12px;">
@@ -526,7 +541,33 @@
       }
 
       const navPayroll=document.getElementById('nav-agent-payroll');
-      if(navPayroll)navPayroll.addEventListener('click',function(event){event.preventDefault();showMainPanel('agent-payroll-panel');loadAttendanceForPayroll();});
+      if(navPayroll)navPayroll.addEventListener('click',function(event){
+        event.preventDefault();
+        showMainPanel('agent-payroll-panel');
+        loadAttendanceForPayroll();
+        let credentials=null;
+        try{credentials=JSON.parse(sessionStorage.getItem('lakeview_auth')||'null')}catch(error){credentials=null}
+        if(!credentials)return;
+        fetch(API_BASE+'/api/agent_payroll',{headers:{'Authorization':'Basic '+btoa(credentials.username+':'+credentials.password)}})
+          .then(function(response){return response.json().catch(function(){return{}}).then(function(data){return{response:response,data:data}})})
+          .then(function(result){
+            if(!result.response.ok)return;
+            const rows=result.data.payroll||[];
+            let bookingEarnings=0;
+            let attendanceEarnings=0;
+            rows.forEach(function(row){
+              const amount=parseFloat(row.agent_commission)||0;
+              if(String(row.unit_id||'').trim().toLowerCase()==='daily attendance'||(row.booking_id&&String(row.booking_id).startsWith('ATT-'))) attendanceEarnings+=amount;
+              else bookingEarnings+=amount;
+            });
+            const bookingEl=document.getElementById('payroll-booking-earnings');
+            const attendanceEl=document.getElementById('payroll-attendance-earnings');
+            const totalEl=document.getElementById('payroll-total-earnings');
+            if(bookingEl)bookingEl.textContent='₱'+bookingEarnings.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+            if(attendanceEl)attendanceEl.textContent='₱'+attendanceEarnings.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+            if(totalEl)totalEl.textContent='₱'+(bookingEarnings+attendanceEarnings).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
+          });
+      });
       const navCaretaker=document.getElementById('nav-caretaker-ledger');
       if(navCaretaker)navCaretaker.addEventListener('click',function(event){event.preventDefault();showMainPanel('caretaker-ledger-panel')});
       const navAnalytics=document.getElementById('nav-analytics');
@@ -568,9 +609,16 @@
               });
             }else{
               if(attendanceCheckIn)attendanceCheckIn.style.display='';
-              const own=rows.find(function(row){return String(row.agent_name||'').toLowerCase()===String(currentActor.name||credentials.username).toLowerCase()});
+              const today=new Date();
+              const todayKey=today.getFullYear()+'-'+String(today.getMonth()+1).padStart(2,'0')+'-'+String(today.getDate()).padStart(2,'0');
+              const own=rows.find(function(row){
+                return String(row.agent_name||'').toLowerCase()===String(currentActor.name||credentials.username).toLowerCase() && String(row.date||'').slice(0,10)==todayKey;
+              });
               attendanceMessage.textContent=own?('Today: '+(own.status||'Pending')+' — ₱'+(own.amount||300)):'No check-in recorded today';
-              if(attendanceList)attendanceList.innerHTML='';
+              if(attendanceCheckIn){
+                attendanceCheckIn.disabled=!!own;
+                attendanceCheckIn.textContent=own?'Already checked in today':'Check In — ₱300 for today';
+              }
             }
           }).catch(function(){attendanceMessage.textContent='Network error loading attendance'});
       }
