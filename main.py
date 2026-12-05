@@ -380,6 +380,11 @@ def whoami(actor: dict = Depends(get_actor)):
     return JSONResponse(status_code=200, content={"type": actor.get("type"), "name": actor.get("name"), "is_agent": bool(actor.get("is_agent"))}, headers={"Access-Control-Allow-Origin": "*"})
 
 
+@app.get("/whoami")
+def whoami_alias(actor: dict = Depends(get_actor)):
+    return JSONResponse(status_code=200, content={"type": actor.get("type"), "name": actor.get("name"), "is_agent": bool(actor.get("is_agent"))}, headers={"Access-Control-Allow-Origin": "*"})
+
+
 @app.post("/api/change_password")
 def change_password(
     current_password: str = Form(...),
