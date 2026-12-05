@@ -1101,7 +1101,7 @@
           async function tryLogin(username, password){
             try{
               const base = getApiBase();
-              const res = await fetch(base + '/whoami', { headers: { 'Authorization': 'Basic ' + btoa(username + ':' + password) } });
+              const res = await fetch(base + '/api/whoami', { headers: { 'Authorization': 'Basic ' + btoa(username + ':' + password) } });
               if (!res.ok) return { error: 'invalid' };
               const data = await res.json();
               return { name: data.name || username, type: data.type };
