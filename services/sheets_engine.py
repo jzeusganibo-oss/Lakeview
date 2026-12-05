@@ -12,18 +12,27 @@ SCOPES = [
 ]
 
 
-def _get_gspread_client() -> gspread.Client:
+def _get_google_credentials():
+    credentials_json = os.getenv("GOOGLE_CREDENTIALS_JSON")
+    if credentials_json:
+        try:
+            import json
+
+            info = json.loads(credentials_json)
+            return Credentials.from_service_account_info(info, scopes=SCOPES)
+        except Exception as exc:
+            raise RuntimeError("GOOGLE_CREDENTIALS_JSON is invalid") from exc
+
     credentials_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "credentials.json")
     if not os.path.exists(credentials_path):
         raise FileNotFoundError(
-            "Google credentials file not found. Set GOOGLE_APPLICATION_CREDENTIALS or place credentials.json in the project root."
+            "Google credentials not configured. Set GOOGLE_CREDENTIALS_JSON or GOOGLE_APPLICATION_CREDENTIALS."
         )
+    return Credentials.from_service_account_file(credentials_path, scopes=SCOPES)
 
-    credentials = Credentials.from_service_account_file(
-        credentials_path,
-        scopes=SCOPES,
-    )
-    return gspread.authorize(credentials)
+
+def _get_gspread_client() -> gspread.Client:
+    return gspread.authorize(_get_google_credentials())
 
 
 def upload_photo_to_drive(file_bytes: bytes, filename: str, content_type: str | None = None) -> str:
@@ -37,8 +46,7 @@ def upload_photo_to_drive(file_bytes: bytes, filename: str, content_type: str | 
     from googleapiclient.http import MediaIoBaseUpload
     import io
 
-    credentials_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "credentials.json")
-    credentials = Credentials.from_service_account_file(credentials_path, scopes=SCOPES)
+    credentials = _get_google_credentials()
     drive_service = build("drive", "v3", credentials=credentials, cache_discovery=False)
 
     folder_id = os.getenv("GOOGLE_DRIVE_FOLDER_ID")
@@ -130,6 +138,69 @@ def _open_or_create_spreadsheet(client: gspread.Client, name: str, owner_email: 
             pass
 
     return spreadsheet, created
+
+
+_SPREADSHEET_CACHE: dict = {"spreadsheet": None, "key": None, "expires_at": 0.0, "worksheets": {}}
+_SPREADSHEET_CACHE_TTL_SECONDS = 55
+
+
+def _resolve_spreadsheet(client: gspread.Client, spreadsheet_name: str):
+    """Open the configured spreadsheet (by ID, then by URL-in-name, then by name/create).
+
+    Cached briefly so the many endpoints/polling calls hitting this within the same
+    few seconds don't each burn a Sheets API read against the per-minute quota."""
+    import time
+
+    spreadsheet_id = os.getenv("SPREADSHEET_ID")
+    cache_key = spreadsheet_id or spreadsheet_name
+    now = time.monotonic()
+    if (
+        _SPREADSHEET_CACHE["spreadsheet"] is not None
+        and _SPREADSHEET_CACHE["key"] == cache_key
+        and now < _SPREADSHEET_CACHE["expires_at"]
+    ):
+        return _SPREADSHEET_CACHE["spreadsheet"]
+
+    spreadsheet = None
+    if spreadsheet_id:
+        try:
+            spreadsheet = client.open_by_key(spreadsheet_id)
+        except Exception:
+            spreadsheet = None
+
+    if spreadsheet is None and "docs.google.com" in spreadsheet_name:
+        import re
+
+        m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
+        if m:
+            try:
+                spreadsheet = client.open_by_key(m.group(1))
+            except Exception:
+                spreadsheet = None
+
+    if spreadsheet is None:
+        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+
+    _SPREADSHEET_CACHE["spreadsheet"] = spreadsheet
+    _SPREADSHEET_CACHE["key"] = cache_key
+    _SPREADSHEET_CACHE["expires_at"] = now + _SPREADSHEET_CACHE_TTL_SECONDS
+    _SPREADSHEET_CACHE["worksheets"] = {}
+    return spreadsheet
+
+
+def _get_cached_worksheet(spreadsheet, title: str):
+    """Return the named worksheet, cached alongside the spreadsheet cache.
+
+    gspread's `Spreadsheet.worksheet()` re-fetches the sheet's metadata (a Sheets
+    API read) on every call, so repeatedly looking up the same tab (e.g. "Bookings")
+    across polling requests burns read-quota for no reason. Raises whatever
+    `spreadsheet.worksheet()` raises (e.g. WorksheetNotFound) on a cache miss."""
+    cached = _SPREADSHEET_CACHE["worksheets"].get(title)
+    if cached is not None:
+        return cached
+    ws = spreadsheet.worksheet(title)
+    _SPREADSHEET_CACHE["worksheets"][title] = ws
+    return ws
 
 
 def append_booking(booking_summary: dict):
@@ -228,6 +299,8 @@ def append_booking(booking_summary: dict):
         "car_plate_no",
         "car_model",
         "car_color",
+        "vehicle_type",
+        "vehicle_count",
         "photo_link",
     ]
 
@@ -278,7 +351,7 @@ def append_booking(booking_summary: dict):
         booking_summary.get("payment_method", ""),
         booking_summary.get("balance", ""),
         booking_summary.get("balance_payment_method", ""),
-        booking_summary.get("paid_balance", ""),
+        booking_summary.get("paid_balance", 0),
         booking_summary.get("guest_name", ""),
         booking_summary.get("contact_number", ""),
         booking_summary.get("pax", ""),
@@ -286,6 +359,8 @@ def append_booking(booking_summary: dict):
         booking_summary.get("car_plate_no", ""),
         booking_summary.get("car_model", ""),
         booking_summary.get("car_color", ""),
+        booking_summary.get("vehicle_type", ""),
+        booking_summary.get("vehicle_count", ""),
         booking_summary.get("photo_link", ""),
     ]
 
@@ -352,10 +427,27 @@ def append_booking(booking_summary: dict):
     return booking_row
 
 
+_AUTO_SETTLE_LAST_RUN = 0.0
+_AUTO_SETTLE_COOLDOWN_SECONDS = 60
+
+
 def _auto_settle_overdue_balances(records: list[dict]) -> list[dict]:
     """If 24h+ have passed since check-in with no balance payment method set,
     assume the guest paid the balance in cash to the unit's caretaker."""
+    import time
     from datetime import datetime, timedelta
+
+    global _AUTO_SETTLE_LAST_RUN
+
+    # This runs a read+write to the sheet per overdue booking, and is invoked on
+    # every call to get_all_bookings()/get_analytics() (i.e. on every poll from
+    # every panel). Throttle it to at most once per cooldown window so a single
+    # overdue booking that keeps failing to persist (e.g. due to a transient
+    # Sheets API quota error) doesn't retry on every request and burn quota further.
+    now_monotonic = time.monotonic()
+    if now_monotonic - _AUTO_SETTLE_LAST_RUN < _AUTO_SETTLE_COOLDOWN_SECONDS:
+        return records
+    _AUTO_SETTLE_LAST_RUN = now_monotonic
 
     now = datetime.utcnow()
     for record in records:
@@ -396,31 +488,10 @@ def get_all_bookings(unit_id: str | None = None) -> list[dict]:
     """
     client = _get_gspread_client()
     spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
-    spreadsheet_id = os.getenv("SPREADSHEET_ID")
-
-    spreadsheet = None
-    if spreadsheet_id:
-        try:
-            spreadsheet = client.open_by_key(spreadsheet_id)
-        except Exception:
-            spreadsheet = None
-
-    if spreadsheet is None:
-        if "docs.google.com" in spreadsheet_name:
-            import re
-
-            m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
-            if m:
-                try:
-                    spreadsheet = client.open_by_key(m.group(1))
-                except Exception:
-                    spreadsheet = None
-
-    if spreadsheet is None:
-        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
 
     try:
-        bookings_ws = spreadsheet.worksheet("Bookings")
+        bookings_ws = _get_cached_worksheet(spreadsheet, "Bookings")
     except Exception:
         bookings_ws = spreadsheet.get_worksheet(0)
 
@@ -479,31 +550,10 @@ def update_booking(booking_id: str, updated_fields: dict) -> bool:
     """
     client = _get_gspread_client()
     spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
-    spreadsheet_id = os.getenv("SPREADSHEET_ID")
-
-    spreadsheet = None
-    if spreadsheet_id:
-        try:
-            spreadsheet = client.open_by_key(spreadsheet_id)
-        except Exception:
-            spreadsheet = None
-
-    if spreadsheet is None:
-        if "docs.google.com" in spreadsheet_name:
-            import re
-
-            m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
-            if m:
-                try:
-                    spreadsheet = client.open_by_key(m.group(1))
-                except Exception:
-                    spreadsheet = None
-
-    if spreadsheet is None:
-        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
 
     try:
-        ws = spreadsheet.worksheet("Bookings")
+        ws = _get_cached_worksheet(spreadsheet, "Bookings")
     except Exception:
         return False
 
@@ -555,7 +605,17 @@ def update_booking(booking_id: str, updated_fields: dict) -> bool:
             updated_fields.get("payment_method", ""),
             updated_fields.get("balance", ""),
             updated_fields.get("balance_payment_method", ""),
-            updated_fields.get("paid_balance", ""),
+            updated_fields.get("paid_balance", 0),
+            updated_fields.get("guest_name", ""),
+            updated_fields.get("contact_number", ""),
+            updated_fields.get("pax", ""),
+            updated_fields.get("notes", ""),
+            updated_fields.get("car_plate_no", ""),
+            updated_fields.get("car_model", ""),
+            updated_fields.get("car_color", ""),
+            updated_fields.get("vehicle_type", ""),
+            updated_fields.get("vehicle_count", ""),
+            updated_fields.get("photo_link", ""),
         ]
         ws.update(f"A{row_number}", [new_row], value_input_option="USER_ENTERED")
         try:
@@ -574,32 +634,11 @@ def delete_booking(booking_id: str) -> bool:
     """
     client = _get_gspread_client()
     spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
-    spreadsheet_id = os.getenv("SPREADSHEET_ID")
-
-    spreadsheet = None
-    if spreadsheet_id:
-        try:
-            spreadsheet = client.open_by_key(spreadsheet_id)
-        except Exception:
-            spreadsheet = None
-
-    if spreadsheet is None:
-        if "docs.google.com" in spreadsheet_name:
-            import re
-
-            m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
-            if m:
-                try:
-                    spreadsheet = client.open_by_key(m.group(1))
-                except Exception:
-                    spreadsheet = None
-
-    if spreadsheet is None:
-        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
 
     def _delete_matching_row(worksheet_name: str) -> bool:
         try:
-            ws = spreadsheet.worksheet(worksheet_name)
+            ws = _get_cached_worksheet(spreadsheet, worksheet_name)
         except Exception:
             return False
         try:
@@ -626,7 +665,7 @@ def delete_booking(booking_id: str) -> bool:
 
     if deleted:
         try:
-            ws = spreadsheet.worksheet("Bookings")
+            ws = _get_cached_worksheet(spreadsheet, "Bookings")
             _write_dashboard_tab(spreadsheet, build_analytics_summary(ws.get_all_records()))
         except Exception:
             pass
@@ -645,34 +684,13 @@ def cancel_booking(booking_id: str) -> bool:
 
     client = _get_gspread_client()
     spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
-    spreadsheet_id = os.getenv("SPREADSHEET_ID")
-
-    spreadsheet = None
-    if spreadsheet_id:
-        try:
-            spreadsheet = client.open_by_key(spreadsheet_id)
-        except Exception:
-            spreadsheet = None
-
-    if spreadsheet is None:
-        if "docs.google.com" in spreadsheet_name:
-            import re
-
-            m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
-            if m:
-                try:
-                    spreadsheet = client.open_by_key(m.group(1))
-                except Exception:
-                    spreadsheet = None
-
-    if spreadsheet is None:
-        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
 
     def _zero_ledger_amount(worksheet_name: str, amount_column: str) -> None:
         # Best-effort: cancelled bookings never get cleaned/commissioned, so the
         # matching Agent Payroll / Caretaker Ledger entries should not be paid out.
         try:
-            ws = spreadsheet.worksheet(worksheet_name)
+            ws = _get_cached_worksheet(spreadsheet, worksheet_name)
             values = ws.get_all_values()
             if not values:
                 return
@@ -693,7 +711,7 @@ def cancel_booking(booking_id: str) -> bool:
             pass
 
     try:
-        ws = spreadsheet.worksheet("Bookings")
+        ws = _get_cached_worksheet(spreadsheet, "Bookings")
     except Exception:
         return False
 
@@ -764,10 +782,10 @@ def _write_dashboard_tab(spreadsheet, summary: dict) -> None:
         [f"Last updated: {datetime.utcnow().isoformat()}"],
         [],
         ["Monthly Summary"],
-        ["Month", "Bookings", "Gross Revenue", "Agent Commission", "Cleaning Fee", "Net Income"],
+        ["Month", "Bookings", "Gross Revenue", "Agent Commission", "Cleaning Fee", "Net Income", "Paid Balance", "Outstanding Balance"],
     ]
     for m in summary.get("monthly", []):
-        rows.append([m["month"], m["bookings"], m["gross_revenue"], m["agent_commission"], m["cleaning_fee"], m["owner_net"]])
+        rows.append([m["month"], m["bookings"], m["gross_revenue"], m["agent_commission"], m["cleaning_fee"], m["owner_net"], m.get("paid_balance", 0), m.get("outstanding_balance", 0)])
 
     rows += [[], ["Gross and Net per Unit"], ["Month", "Unit", "Bookings", "Gross Revenue", "Net Income"]]
     for u in summary.get("per_unit", []):
@@ -884,6 +902,9 @@ def build_analytics_summary(records: list[dict]) -> dict:
         if balance_payment_method == caretaker:
             cash_collected += _to_float(row.get("paid_balance", 0))
 
+        paid_balance = _to_float(row.get("paid_balance", 0)) if status != "cancelled" else 0.0
+        outstanding_balance = _to_float(row.get("balance", 0)) if status != "cancelled" else 0.0
+
         monthly.setdefault(key, {
             "month": key,
             "bookings": 0,
@@ -892,6 +913,8 @@ def build_analytics_summary(records: list[dict]) -> dict:
             "cleaning_fee": 0.0,
             "owner_net": 0.0,
             "net_income": 0.0,
+            "paid_balance": 0.0,
+            "outstanding_balance": 0.0,
         })
         monthly[key]["bookings"] += 1
         monthly[key]["gross_revenue"] += gross
@@ -899,6 +922,8 @@ def build_analytics_summary(records: list[dict]) -> dict:
         monthly[key]["cleaning_fee"] += cleaning_fee
         monthly[key]["owner_net"] += owner_net
         monthly[key]["net_income"] += owner_net
+        monthly[key]["paid_balance"] += paid_balance
+        monthly[key]["outstanding_balance"] += outstanding_balance
 
         per_unit.setdefault((key, unit_id), {
             "month": key,
@@ -952,8 +977,9 @@ def build_analytics_summary(records: list[dict]) -> dict:
             "owner_net": owner_net,
             "reservation_fee": _to_float(row.get("reservation_fee", 0)),
             "payment_method": row.get("payment_method", ""),
-            "paid_balance": _to_float(row.get("paid_balance", 0)),
+            "paid_balance": paid_balance,
             "balance_payment_method": row.get("balance_payment_method", ""),
+            "outstanding_balance": outstanding_balance,
         })
 
     # sort ascending by unit/caretaker first, then descending by month (stable sort
@@ -981,31 +1007,10 @@ def get_analytics(last_n_months: int = 12) -> dict:
     from datetime import datetime
     client = _get_gspread_client()
     spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
-    spreadsheet_id = os.getenv("SPREADSHEET_ID")
-
-    spreadsheet = None
-    if spreadsheet_id:
-        try:
-            spreadsheet = client.open_by_key(spreadsheet_id)
-        except Exception:
-            spreadsheet = None
-
-    if spreadsheet is None:
-        if "docs.google.com" in spreadsheet_name:
-            import re
-
-            m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
-            if m:
-                try:
-                    spreadsheet = client.open_by_key(m.group(1))
-                except Exception:
-                    spreadsheet = None
-
-    if spreadsheet is None:
-        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
 
     try:
-        bookings_ws = spreadsheet.worksheet("Bookings")
+        bookings_ws = _get_cached_worksheet(spreadsheet, "Bookings")
     except Exception:
         bookings_ws = spreadsheet.get_worksheet(0)
 
@@ -1035,12 +1040,14 @@ def get_analytics(last_n_months: int = 12) -> dict:
             "agent_commission": 0.0,
             "cleaning_fee": 0.0,
             "owner_net": 0.0,
+            "paid_balance": 0.0,
+            "outstanding_balance": 0.0,
         })
         months_list.append(stats)
 
     history = []
     try:
-        analytics_ws = spreadsheet.worksheet("Analytics")
+        analytics_ws = _get_cached_worksheet(spreadsheet, "Analytics")
         vals = analytics_ws.get_all_records()
         history = vals
     except Exception:
@@ -1102,31 +1109,10 @@ def get_agent_payroll() -> list[dict]:
     """
     client = _get_gspread_client()
     spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
-    spreadsheet_id = os.getenv("SPREADSHEET_ID")
-
-    spreadsheet = None
-    if spreadsheet_id:
-        try:
-            spreadsheet = client.open_by_key(spreadsheet_id)
-        except Exception:
-            spreadsheet = None
-
-    if spreadsheet is None:
-        if "docs.google.com" in spreadsheet_name:
-            import re
-
-            m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
-            if m:
-                try:
-                    spreadsheet = client.open_by_key(m.group(1))
-                except Exception:
-                    spreadsheet = None
-
-    if spreadsheet is None:
-        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
 
     try:
-        ws = spreadsheet.worksheet("Agent Payroll")
+        ws = _get_cached_worksheet(spreadsheet, "Agent Payroll")
     except Exception:
         # ensure worksheet exists and return empty list
         try:
@@ -1175,31 +1161,10 @@ def update_agent_payroll_status(booking_ids: list[str], new_status: str) -> int:
         return 0
     client = _get_gspread_client()
     spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
-    spreadsheet_id = os.getenv("SPREADSHEET_ID")
-
-    spreadsheet = None
-    if spreadsheet_id:
-        try:
-            spreadsheet = client.open_by_key(spreadsheet_id)
-        except Exception:
-            spreadsheet = None
-
-    if spreadsheet is None:
-        if "docs.google.com" in spreadsheet_name:
-            import re
-
-            m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
-            if m:
-                try:
-                    spreadsheet = client.open_by_key(m.group(1))
-                except Exception:
-                    spreadsheet = None
-
-    if spreadsheet is None:
-        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
 
     try:
-        ws = spreadsheet.worksheet("Agent Payroll")
+        ws = _get_cached_worksheet(spreadsheet, "Agent Payroll")
     except Exception:
         return 0
 
@@ -1234,31 +1199,10 @@ def get_caretaker_ledger() -> list[dict]:
     """
     client = _get_gspread_client()
     spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
-    spreadsheet_id = os.getenv("SPREADSHEET_ID")
-
-    spreadsheet = None
-    if spreadsheet_id:
-        try:
-            spreadsheet = client.open_by_key(spreadsheet_id)
-        except Exception:
-            spreadsheet = None
-
-    if spreadsheet is None:
-        if "docs.google.com" in spreadsheet_name:
-            import re
-
-            m = re.search(r"/d/([a-zA-Z0-9-_]+)", spreadsheet_name)
-            if m:
-                try:
-                    spreadsheet = client.open_by_key(m.group(1))
-                except Exception:
-                    spreadsheet = None
-
-    if spreadsheet is None:
-        spreadsheet, _ = _open_or_create_spreadsheet(client, spreadsheet_name)
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
 
     try:
-        ws = spreadsheet.worksheet("Caretaker Ledger")
+        ws = _get_cached_worksheet(spreadsheet, "Caretaker Ledger")
     except Exception:
         # ensure worksheet exists and return empty list
         try:
@@ -1290,5 +1234,82 @@ def get_caretaker_ledger() -> list[dict]:
         booking = booking_lookup.get(str(record.get("booking_id", "")).strip(), {})
         record["unit_id"] = booking.get("unit_id", "")
         record["check_in"] = booking.get("check_in", "")
+        record["check_out"] = booking.get("check_out", "")
+
+    # Once a booking's stay is over the caretaker has already cleaned the unit,
+    # so the cleaning fee is considered settled even if nobody toggled it manually.
+    if "status" in headers and "booking_id" in headers:
+        from datetime import date, datetime
+
+        today = date.today()
+        status_idx = headers.index("status")
+        id_idx = headers.index("booking_id")
+        updates = []
+        updated_row_numbers = set()
+        for i, row in enumerate(data_rows, start=2):
+            booking_id = row[id_idx] if len(row) > id_idx else ""
+            current_status = (row[status_idx] if len(row) > status_idx else "").strip()
+            if current_status.lower() in ("fully paid", "cancelled"):
+                continue
+            booking = booking_lookup.get(str(booking_id).strip())
+            if not booking:
+                continue
+            try:
+                check_out_date = datetime.strptime(str(booking.get("check_out"))[:10], "%Y-%m-%d").date()
+            except (TypeError, ValueError):
+                continue
+            if check_out_date > today:
+                continue
+            updates.append({"range": gspread.utils.rowcol_to_a1(i, status_idx + 1), "values": [["Fully Paid"]]})
+            updated_row_numbers.add(i)
+
+        if updates:
+            try:
+                ws.batch_update(updates, value_input_option="USER_ENTERED")
+                for i, record in enumerate(records, start=2):
+                    if i in updated_row_numbers:
+                        record["status"] = "Fully Paid"
+            except Exception:
+                logger.exception("failed auto-settling caretaker ledger status")
 
     return records
+
+
+def update_caretaker_ledger_status(booking_ids: list[str], new_status: str) -> int:
+    """Bulk-update the status column for rows matching the given booking_ids in 'Caretaker Ledger'.
+
+    Returns the number of rows updated.
+    """
+    if not booking_ids:
+        return 0
+    client = _get_gspread_client()
+    spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
+
+    try:
+        ws = _get_cached_worksheet(spreadsheet, "Caretaker Ledger")
+    except Exception:
+        return 0
+
+    try:
+        values = ws.get_all_values()
+        if not values:
+            return 0
+        headers = [h.strip() for h in values[0]]
+        if "booking_id" not in headers or "status" not in headers:
+            return 0
+        id_idx = headers.index("booking_id")
+        status_idx = headers.index("status")
+        wanted = set(booking_ids)
+
+        updates = []
+        for i, row in enumerate(values[1:], start=2):
+            if len(row) > id_idx and row[id_idx] in wanted:
+                cell = gspread.utils.rowcol_to_a1(i, status_idx + 1)
+                updates.append({"range": cell, "values": [[new_status]]})
+
+        if updates:
+            ws.batch_update(updates, value_input_option="USER_ENTERED")
+        return len(updates)
+    except Exception:
+        return 0

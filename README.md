@@ -6,7 +6,7 @@ Setup
 
 1. Enable the Google Sheets and Drive APIs in the Google Cloud Console.
 2. Create a service account and generate a JSON key. Download the key file.
-3. Set `GOOGLE_APPLICATION_CREDENTIALS` to the path of the JSON key, or place the file as `credentials.json` in the project root.
+3. Set `GOOGLE_APPLICATION_CREDENTIALS` to the path of the JSON key, or place the file as `credentials.json` in the project root. For Render, set `GOOGLE_CREDENTIALS_JSON` to the complete JSON key content; do not commit the JSON file.
 4. (Optional) Set `SPREADSHEET_NAME` to the desired sheet name. Default: `Tagaytay_Lakeview_Staycation_Accounting_2026`.
 5. You can set `SPREADSHEET_ID` to the sheet ID (recommended when you already created the sheet). To extract the ID from a sheet URL like:
 
@@ -44,5 +44,16 @@ Worksheet tabs created/used
 Notes
 
 - If you prefer to create the sheet manually in your Drive, create it with the same name and share edit access with the service account email (found in the JSON key) so the service account can append rows.
+
+## Render deployment
+
+1. In the Render Environment settings, set `GOOGLE_CREDENTIALS_JSON` to the full contents of the service-account JSON key.
+2. Set `SPREADSHEET_ID` to the ID from the Google Sheets URL.
+3. Share the spreadsheet with the service-account email from the JSON key and grant it Editor access.
+4. Enable the Google Sheets API and Google Drive API in the Google Cloud project.
+5. Redeploy. The public `GET /api/bookings` endpoint is the source of calendar events.
+
+Do not set `GOOGLE_APPLICATION_CREDENTIALS` to `/etc/secrets/...` unless that secret file has been uploaded and mounted in Render.
+
 # Lakeview
 # Lakeview

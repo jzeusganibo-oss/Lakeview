@@ -12,5 +12,7 @@ services:
         sync: false
       - key: SPREADSHEET_ID
         sync: false
+      - key: GOOGLE_CREDENTIALS_JSON
+        sync: false
       - key: GOOGLE_APPLICATION_CREDENTIALS
-        value: /etc/secrets/lakeview-505806-52ea23e169ba.json
+        sync: false

@@ -21,6 +21,7 @@ from services.sheets_engine import get_all_bookings
 from services.sheets_engine import get_agent_payroll
 from services.sheets_engine import update_agent_payroll_status
 from services.sheets_engine import get_caretaker_ledger
+from services.sheets_engine import update_caretaker_ledger_status
 from services.sheets_engine import get_analytics
 from services.sheets_engine import update_booking
 from services.sheets_engine import delete_booking, cancel_booking
@@ -217,8 +218,26 @@ def validate_booking_input(data: dict) -> dict:
     car_plate_no = str(data.get("car_plate_no", "")).strip()
     car_model = str(data.get("car_model", "")).strip()
     car_color = str(data.get("car_color", "")).strip()
-    if parking_fee > 0 and not (car_plate_no and car_model and car_color):
-        raise ValueError("car_plate_no, car_model, and car_color are required when parking is availed")
+    vehicle_type = str(data.get("vehicle_type", "")).strip()
+    try:
+        vehicle_count = int(data.get("vehicle_count") or (1 if vehicle_type == "Motorcycle" else 0))
+    except (TypeError, ValueError):
+        vehicle_count = 0
+
+    if parking_fee <= 0:
+        vehicle_type = ""
+        vehicle_count = 0
+    elif vehicle_type not in ("Car", "Motorcycle"):
+        raise ValueError("vehicle_type must be Car or Motorcycle when parking is availed")
+
+    if vehicle_type == "Motorcycle":
+        if vehicle_count < 1 or vehicle_count > 3:
+            raise ValueError("Motorcycle quantity must be between 1 and 3")
+        car_plate_no = car_model = car_color = ""
+    elif vehicle_type == "Car":
+        vehicle_count = 1
+        if not (car_plate_no and car_model and car_color):
+            raise ValueError("car_plate_no, car_model, and car_color are required for car parking")
 
     return {
         "unit_id": unit_id,
@@ -237,11 +256,13 @@ def validate_booking_input(data: dict) -> dict:
         "car_plate_no": car_plate_no,
         "car_model": car_model,
         "car_color": car_color,
+        "vehicle_type": vehicle_type,
+        "vehicle_count": vehicle_count,
     }
 
 
-def _check_parking_conflict(check_in: str, check_out: str, exclude_booking_id: Optional[str] = None) -> bool:
-    """There is only 1 parking slot: return True if it's already booked on an overlapping date."""
+def _check_parking_conflict(check_in: str, check_out: str, exclude_booking_id: Optional[str] = None, vehicle_type: str = "", vehicle_count: int = 1) -> bool:
+    """Check the parking slot. Cars reserve the full slot; motorcycles share capacity up to 3."""
     try:
         new_in = datetime.strptime(check_in, "%Y-%m-%d").date()
         new_out = datetime.strptime(check_out, "%Y-%m-%d").date()
@@ -254,6 +275,7 @@ def _check_parking_conflict(check_in: str, check_out: str, exclude_booking_id: O
         logger.exception('failed to check parking conflicts')
         return False
 
+    overlapping_motorcycles = 0
     for b in bookings:
         if exclude_booking_id and str(b.get("booking_id")) == str(exclude_booking_id):
             continue
@@ -265,6 +287,51 @@ def _check_parking_conflict(check_in: str, check_out: str, exclude_booking_id: O
             existing_in = datetime.strptime(str(b.get("check_in")), "%Y-%m-%d").date()
             existing_out = datetime.strptime(str(b.get("check_out")), "%Y-%m-%d").date()
         except (ValueError, TypeError):
+            continue
+        if not (existing_in < new_out and existing_out > new_in):
+            continue
+
+        existing_type = str(b.get("vehicle_type", "")).strip()
+        if existing_type not in ("Car", "Motorcycle"):
+            existing_type = "Car"
+        if vehicle_type == "Car" or existing_type == "Car":
+            return True
+        if existing_type == "Motorcycle":
+            try:
+                overlapping_motorcycles += int(b.get("vehicle_count") or 1)
+            except (TypeError, ValueError):
+                overlapping_motorcycles += 1
+
+    if vehicle_type == "Motorcycle":
+        return overlapping_motorcycles + vehicle_count > 3
+    return False
+
+
+def _check_unit_booking_conflict(unit_id: str, check_in: str, check_out: str, exclude_booking_id: Optional[str] = None) -> bool:
+    """Return True when another active booking overlaps this unit's stay dates."""
+    try:
+        new_in = datetime.strptime(check_in, "%Y-%m-%d").date()
+        new_out = datetime.strptime(check_out, "%Y-%m-%d").date()
+    except ValueError:
+        return False
+
+    try:
+        bookings = get_all_bookings()
+    except Exception:
+        logger.exception("failed to check unit booking conflicts")
+        return False
+
+    for booking in bookings:
+        if exclude_booking_id and str(booking.get("booking_id")) == str(exclude_booking_id):
+            continue
+        if str(booking.get("status", "")).strip().lower() == "cancelled":
+            continue
+        if str(booking.get("unit_id", "")).strip() != str(unit_id).strip():
+            continue
+        try:
+            existing_in = datetime.strptime(str(booking.get("check_in", "")), "%Y-%m-%d").date()
+            existing_out = datetime.strptime(str(booking.get("check_out", "")), "%Y-%m-%d").date()
+        except (TypeError, ValueError):
             continue
         if existing_in < new_out and existing_out > new_in:
             return True
@@ -287,10 +354,12 @@ def list_bookings(unit: str | None = None):
         logger.info(f"list_bookings called unit={unit}")
         records = get_all_bookings(unit_id=unit)
         return JSONResponse(status_code=200, content={"bookings": records}, headers={"Access-Control-Allow-Origin": "*"})
+    except (FileNotFoundError, RuntimeError) as exc:
+        logger.error("Calendar unavailable due to Google Sheets configuration: %s", exc)
+        return JSONResponse(status_code=503, content={"bookings": [], "error": "calendar configuration unavailable", "detail": str(exc)}, headers={"Access-Control-Allow-Origin": "*"})
     except Exception:
-        # return an error to help client debugging
-        logger.exception('list_bookings failed')
-        return JSONResponse(status_code=500, content={"bookings": [], "error": "internal server error"}, headers={"Access-Control-Allow-Origin": "*"})
+        logger.exception("list_bookings failed")
+        return JSONResponse(status_code=503, content={"bookings": [], "error": "calendar temporarily unavailable"}, headers={"Access-Control-Allow-Origin": "*"})
 
 
 @app.get("/health")
@@ -392,6 +461,31 @@ def caretaker_ledger(actor: dict = Depends(get_actor)):
         return JSONResponse(status_code=500, content={"caretaker_ledger": [], "error": "internal server error"}, headers={"Access-Control-Allow-Origin": "*"})
 
 
+CARETAKER_LEDGER_STATUSES = {"Pending", "Fully Paid", "Cancelled"}
+
+
+@app.post("/api/caretaker_ledger/update_status")
+def caretaker_ledger_update_status(
+    booking_ids: str = Form(...),
+    status: str = Form(...),
+    actor: dict = Depends(get_actor),
+):
+    if actor.get('type') != 'admin':
+        raise HTTPException(status_code=403, detail="forbidden: admin only")
+    status = status.strip()
+    if status not in CARETAKER_LEDGER_STATUSES:
+        raise HTTPException(status_code=400, detail=f"status must be one of {sorted(CARETAKER_LEDGER_STATUSES)}")
+    ids = [b.strip() for b in booking_ids.split(",") if b.strip()]
+    if not ids:
+        raise HTTPException(status_code=400, detail="booking_ids is required")
+    try:
+        updated = update_caretaker_ledger_status(ids, status)
+        return JSONResponse(status_code=200, content={"updated": updated}, headers={"Access-Control-Allow-Origin": "*"})
+    except Exception:
+        logger.exception('caretaker_ledger_update_status failed')
+        raise HTTPException(status_code=500, detail="internal server error")
+
+
 @app.get("/api/analytics")
 def analytics(actor: dict = Depends(get_actor)):
     # admin-only analytics
@@ -426,6 +520,8 @@ def _build_booking_result(validated_data: dict) -> dict:
     booking_result["car_plate_no"] = validated_data.get("car_plate_no", "")
     booking_result["car_model"] = validated_data.get("car_model", "")
     booking_result["car_color"] = validated_data.get("car_color", "")
+    booking_result["vehicle_type"] = validated_data.get("vehicle_type", "")
+    booking_result["vehicle_count"] = validated_data.get("vehicle_count", 0)
     return booking_result
 
 
@@ -457,6 +553,8 @@ def create_booking(
     car_plate_no: str = Form(""),
     car_model: str = Form(""),
     car_color: str = Form(""),
+    vehicle_type: str = Form(""),
+    vehicle_count: Optional[str] = Form(None),
     photo: Optional[UploadFile] = File(None),
     actor: dict = Depends(get_actor),
 ):
@@ -479,10 +577,26 @@ def create_booking(
                 "car_plate_no": car_plate_no,
                 "car_model": car_model,
                 "car_color": car_color,
+                "vehicle_type": vehicle_type,
+                "vehicle_count": vehicle_count,
             }
         )
-        if validated_data["parking_fee"] > 0 and _check_parking_conflict(validated_data["check_in"], validated_data["check_out"]):
-            raise ValueError("Parking slot is already booked for an overlapping date")
+        if validated_data["parking_fee"] > 0:
+            parking_error = _parking_conflict_detail(
+                validated_data["check_in"],
+                validated_data["check_out"],
+                None,
+                validated_data["vehicle_type"],
+                validated_data["vehicle_count"],
+            )
+            if parking_error:
+                raise HTTPException(status_code=400, detail=parking_error)
+        if _check_unit_booking_conflict(
+            validated_data["unit_id"],
+            validated_data["check_in"],
+            validated_data["check_out"],
+        ):
+            raise HTTPException(status_code=400, detail=f"Unit {validated_data['unit_id']} is already booked for the selected dates")
         booking_result = _build_booking_result(validated_data)
         booking_result["status"] = "Pending"
         _maybe_mark_fully_paid(booking_result)
@@ -538,6 +652,16 @@ def update_booking_endpoint(
     balance_payment_method: Optional[str] = Form(None),
     paid_balance: Optional[str] = Form(None),
     status: Optional[str] = Form(None),
+    guest_name: str = Form(""),
+    contact_number: str = Form(""),
+    pax: Optional[str] = Form(None),
+    notes: str = Form(""),
+    car_plate_no: str = Form(""),
+    car_model: str = Form(""),
+    car_color: str = Form(""),
+    vehicle_type: str = Form(""),
+    vehicle_count: Optional[str] = Form(None),
+    photo: Optional[UploadFile] = File(None),
     actor: dict = Depends(get_actor),
 ):
     booking_id = booking_id.strip()
@@ -568,10 +692,50 @@ def update_booking_endpoint(
                 "reservation_fee": reservation_fee,
                 "payment_method": payment_method,
                 "balance": balance,
+                "guest_name": guest_name,
+                "contact_number": contact_number,
+                "pax": pax,
+                "notes": notes,
+                "car_plate_no": car_plate_no,
+                "car_model": car_model,
+                "car_color": car_color,
+                "vehicle_type": vehicle_type,
+                "vehicle_count": vehicle_count,
             }
         )
+        if validated_data["parking_fee"] > 0 and _check_parking_conflict(
+            validated_data["check_in"],
+            validated_data["check_out"],
+            exclude_booking_id=booking_id,
+            vehicle_type=validated_data["vehicle_type"],
+            vehicle_count=validated_data["vehicle_count"],
+        ):
+            raise HTTPException(status_code=400, detail="No parking capacity is available for the selected dates")
+        if _check_unit_booking_conflict(
+            validated_data["unit_id"],
+            validated_data["check_in"],
+            validated_data["check_out"],
+            exclude_booking_id=booking_id,
+        ):
+            raise HTTPException(status_code=400, detail=f"Unit {validated_data['unit_id']} is already booked for the selected dates")
         booking_result = _build_booking_result(validated_data)
         booking_result["booking_id"] = booking_id
+        try:
+            existing = next((row for row in get_all_bookings() if str(row.get("booking_id")) == booking_id), None)
+            if existing:
+                booking_result["photo_link"] = existing.get("photo_link", "")
+        except Exception:
+            logger.exception("failed to load existing booking before update")
+
+        if photo is not None and photo.filename:
+            try:
+                file_bytes = photo.file.read()
+                if file_bytes:
+                    booking_result["photo_link"] = upload_photo_to_drive(file_bytes, photo.filename, photo.content_type)
+            except Exception:
+                logger.exception("failed to upload replacement booking photo")
+                raise HTTPException(status_code=400, detail="The booking photo could not be uploaded")
+
         booking_result["balance_payment_method"] = balance_payment_method
         booking_result["paid_balance"] = paid_balance if paid_balance is not None else 0
         # Recompute the outstanding balance from scratch (gross - reservation - paid so far)
@@ -648,4 +812,15 @@ def cancel_booking_endpoint(
     except Exception:
         logger.exception('cancel_booking failed')
         raise HTTPException(status_code=500, detail="internal server error")
+
+
+def _parking_conflict_detail(check_in: str, check_out: str, exclude_booking_id: Optional[str], vehicle_type: str, vehicle_count: int) -> str:
+    """Return a user-facing parking conflict message, or an empty string."""
+    if not _check_parking_conflict(check_in, check_out, exclude_booking_id, vehicle_type, vehicle_count):
+        return ""
+    if vehicle_type == "Car":
+        return f"Parking unavailable: only 1 car slot is available for {check_in} to {check_out}"
+    if vehicle_type == "Motorcycle":
+        return f"Parking unavailable: only 3 motorcycles are allowed for {check_in} to {check_out}"
+    return f"Parking unavailable for {check_in} to {check_out}"
 
