@@ -275,6 +275,7 @@
               <p class="text-sm font-medium text-slate-700">Daily Attendance</p>
               <button id="payroll-attendance-check-in" type="button" class="mt-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white">Check In — ₱300 for today</button>
               <div id="payroll-attendance-message" class="mt-2 text-sm text-slate-600"></div>
+              <div id="payroll-attendance-list" class="mt-2 overflow-auto"></div>
             </div>
      </div>
         </div>
@@ -468,8 +469,10 @@
       const loginForm = document.getElementById('login-form');
       const loginError = document.getElementById('login-error');
       const loggedInAs = document.getElementById('logged-in-as');
+      let currentActor = null;
 
       function enterApp(actor, credentials){
+        currentActor = actor;
         try{ sessionStorage.setItem('lakeview_auth', JSON.stringify(credentials)); }catch(error){}
         if(loginScreen) loginScreen.style.display='none';
         if(appShell) appShell.style.display='';
@@ -523,7 +526,7 @@
       }
 
       const navPayroll=document.getElementById('nav-agent-payroll');
-      if(navPayroll)navPayroll.addEventListener('click',function(event){event.preventDefault();showMainPanel('agent-payroll-panel')});
+      if(navPayroll)navPayroll.addEventListener('click',function(event){event.preventDefault();showMainPanel('agent-payroll-panel');loadAttendanceForPayroll();});
       const navCaretaker=document.getElementById('nav-caretaker-ledger');
       if(navCaretaker)navCaretaker.addEventListener('click',function(event){event.preventDefault();showMainPanel('caretaker-ledger-panel')});
       const navAnalytics=document.getElementById('nav-analytics');
@@ -532,19 +535,58 @@
 
       const attendanceCheckIn=document.getElementById('payroll-attendance-check-in');
       const attendanceMessage=document.getElementById('payroll-attendance-message');
+      const attendanceList=document.getElementById('payroll-attendance-list');
+
+      function loadAttendanceForPayroll(){
+        let credentials=null;
+        try{credentials=JSON.parse(sessionStorage.getItem('lakeview_auth')||'null')}catch(error){credentials=null}
+        if(!credentials || !attendanceMessage) return;
+        attendanceMessage.textContent='Loading attendance...';
+        fetch(API_BASE+'/api/attendance',{headers:{'Authorization':'Basic '+btoa(credentials.username+':'+credentials.password)}})
+          .then(function(response){return response.json().catch(function(){return{}}).then(function(data){return {response:response,data:data}})})
+          .then(function(result){
+            if(!result.response.ok){attendanceMessage.textContent=result.data.detail||'Unable to load attendance';return}
+            const rows=result.data.attendance||[];
+            if(currentActor && currentActor.type==='admin'){
+              if(attendanceCheckIn)attendanceCheckIn.style.display='none';
+              attendanceMessage.textContent=rows.length+' attendance record'+(rows.length===1?'':'s');
+              if(!attendanceList)return;
+              if(!rows.length){attendanceList.textContent='No attendance records yet.';return}
+              let html='<table class="w-full text-sm"><thead><tr class="text-left text-slate-600"><th class="p-2">Date</th><th class="p-2">Agent</th><th class="p-2">Amount</th><th class="p-2">Status</th><th class="p-2">Action</th></tr></thead><tbody>';
+              rows.slice().sort(function(a,b){return String(b.date||'').localeCompare(String(a.date||''))}).forEach(function(row){
+                html+='<tr class="border-t"><td class="p-2">'+(row.date||'')+'</td><td class="p-2">'+(row.agent_name||'')+'</td><td class="p-2">₱'+(row.amount||300)+'</td><td class="p-2">'+(row.status||'Pending')+'</td><td class="p-2"><button type="button" data-attendance-date="'+(row.date||'')+'" data-attendance-agent="'+(row.agent_name||'')+'" data-attendance-status="Approved" class="mr-1 rounded border border-emerald-300 px-2 py-1 text-xs text-emerald-700">Approve</button><button type="button" data-attendance-date="'+(row.date||'')+'" data-attendance-agent="'+(row.agent_name||'')+'" data-attendance-status="Rejected" class="rounded border border-rose-300 px-2 py-1 text-xs text-rose-700">Reject</button></td></tr>';
+              });
+              html+='</tbody></table>';attendanceList.innerHTML=html;
+              attendanceList.querySelectorAll('[data-attendance-status]').forEach(function(button){
+                button.addEventListener('click',function(){
+                  const form=new FormData();
+                  form.append('attendance_rows',JSON.stringify([{date:button.dataset.attendanceDate,agent_name:button.dataset.attendanceAgent}]));
+                  form.append('status',button.dataset.attendanceStatus);
+                  fetch(API_BASE+'/api/attendance/update_status',{method:'POST',headers:{'Authorization':'Basic '+btoa(credentials.username+':'+credentials.password)},body:form})
+                    .then(function(response){if(response.ok)loadAttendanceForPayroll();else attendanceMessage.textContent='Failed to update attendance'});
+                });
+              });
+            }else{
+              if(attendanceCheckIn)attendanceCheckIn.style.display='';
+              const own=rows.find(function(row){return String(row.agent_name||'').toLowerCase()===String(currentActor.name||credentials.username).toLowerCase()});
+              attendanceMessage.textContent=own?('Today: '+(own.status||'Pending')+' — ₱'+(own.amount||300)):'No check-in recorded today';
+              if(attendanceList)attendanceList.innerHTML='';
+            }
+          }).catch(function(){attendanceMessage.textContent='Network error loading attendance'});
+      }
+
       if(attendanceCheckIn){
         attendanceCheckIn.addEventListener('click',function(){
+          if(!currentActor || currentActor.type==='admin'){attendanceMessage.textContent='Only agents can check in.';return}
           let credentials=null;
           try{credentials=JSON.parse(sessionStorage.getItem('lakeview_auth')||'null')}catch(error){credentials=null}
-          if(!credentials){if(attendanceMessage)attendanceMessage.textContent='Please log in again.';return}
+          if(!credentials){attendanceMessage.textContent='Please log in again.';return}
           attendanceCheckIn.disabled=true;
-          if(attendanceMessage)attendanceMessage.textContent='Checking in...';
+          attendanceMessage.textContent='Checking in...';
           fetch(API_BASE+'/api/attendance/check_in',{method:'POST',headers:{'Authorization':'Basic '+btoa(credentials.username+':'+credentials.password)}})
-            .then(function(response){return response.json().catch(function(){return{}}).then(function(data){return {response:response,data:data}})})
-            .then(function(result){
-              if(attendanceMessage)attendanceMessage.textContent=!result.response.ok?(result.data.detail||'Check-in failed'):(result.data.message||'Checked in successfully');
-            })
-            .catch(function(){if(attendanceMessage)attendanceMessage.textContent='Network error';})
+            .then(function(response){return response.json().catch(function(){return{}}).then(function(data){return{response:response,data:data}})})
+            .then(function(result){attendanceMessage.textContent=!result.response.ok?(result.data.detail||'Check-in failed'):(result.data.message||'Checked in successfully');loadAttendanceForPayroll();})
+            .catch(function(){attendanceMessage.textContent='Network error'})
             .then(function(){attendanceCheckIn.disabled=false});
         });
       }
