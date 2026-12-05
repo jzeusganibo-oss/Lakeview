@@ -536,8 +536,26 @@
       })();
 
       function showMainPanel(panelId){
-        ['agent-payroll-panel','caretaker-ledger-panel','analytics-panel'].forEach(function(id){const el=document.getElementById(id);if(el)el.style.display='none'});
-        const panel=document.getElementById(panelId); if(panel)panel.style.display='block';
+        const mainGrid=document.querySelector('.grid');
+        ['agent-payroll-panel','caretaker-ledger-panel','analytics-panel'].forEach(function(id){
+          const el=document.getElementById(id);
+          if(el)el.style.display='none';
+        });
+        if(panelId){
+          if(mainGrid)mainGrid.style.display='none';
+          const panel=document.getElementById(panelId);
+          if(panel)panel.style.display='block';
+        }else{
+          if(mainGrid)mainGrid.style.display='';
+        }
+      }
+
+      const navBookings=document.getElementById('nav-bookings');
+      if(navBookings){
+        navBookings.addEventListener('click',function(event){
+          event.preventDefault();
+          showMainPanel('');
+        });
       }
 
       const navPayroll=document.getElementById('nav-agent-payroll');
