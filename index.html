@@ -56,6 +56,7 @@
           <a href="#" id="nav-agent-payroll" class="block rounded-lg px-4 py-3 text-slate-300 transition hover:bg-slate-800 hover:text-white" style="display:none;">Agent Payroll</a>
           <a href="#" id="nav-caretaker-ledger" class="admin-only block rounded-lg px-4 py-3 text-slate-300 transition hover:bg-slate-800 hover:text-white" style="display:none;">Caretaker Ledger</a>
           <a href="#" id="nav-analytics" class="admin-only block rounded-lg px-4 py-3 text-slate-300 transition hover:bg-slate-800 hover:text-white" style="display:none;">Analytics</a>
+          <a href="#" id="nav-attendance" class="block rounded-lg px-4 py-3 text-slate-300 transition hover:bg-slate-800 hover:text-white" style="display:none;">Attendance</a>
         </nav>
 
         <div class="mt-8 border-t border-slate-800 pt-4 text-sm text-slate-400">
@@ -280,6 +281,20 @@
             </div>
             <div id="caretaker-message" class="mt-3 text-sm text-slate-600"></div>
             <div id="caretaker-table-container" class="mt-3 overflow-auto"></div>
+          </div>
+        </div>
+        <div id="attendance-panel" style="display:none; margin-top:12px;">
+          <div class="card">
+            <div class="flex items-center justify-between">
+              <h3 class="text-lg font-semibold">Daily Attendance</h3>
+              <button id="close-attendance" class="nav-button">Close</button>
+            </div>
+            <div id="attendance-agent-actions" class="mt-4" style="display:none;">
+              <button id="attendance-check-in" type="button" class="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-emerald-700">Check In — ₱300 for today</button>
+              <span id="attendance-check-in-message" class="ml-3 text-sm text-slate-600"></span>
+            </div>
+            <div id="attendance-message" class="mt-3 text-sm text-slate-600"></div>
+            <div id="attendance-table-container" class="mt-3 overflow-auto"></div>
           </div>
         </div>
         <div id="analytics-panel" style="display:none; margin-top:12px;">
@@ -1025,12 +1040,14 @@
           async function refreshRoleVisibility(){
             const adminLinks = document.querySelectorAll('.admin-only');
             const payrollLink = document.getElementById('nav-agent-payroll');
+            const attendanceLink = document.getElementById('nav-attendance');
             const changePasswordLink = document.getElementById('change-password-link');
             const username = document.querySelector('input[name="username"]')?.value || '';
             const password = document.querySelector('input[name="password"]')?.value || '';
             if (!username || !password){
               adminLinks.forEach(el=> el.style.display = 'none');
               if (payrollLink) payrollLink.style.display = 'none';
+              if (attendanceLink) attendanceLink.style.display = 'none';
               if (changePasswordLink) changePasswordLink.style.display = 'none';
               return;
             }
@@ -1040,6 +1057,7 @@
               if (!res.ok){
                 adminLinks.forEach(el=> el.style.display = 'none');
                 if (payrollLink) payrollLink.style.display = 'none';
+                if (attendanceLink) attendanceLink.style.display = 'none';
                 if (changePasswordLink) changePasswordLink.style.display = 'none';
                 return;
               }
@@ -1048,10 +1066,12 @@
               const isAgent = data && data.is_agent;
               adminLinks.forEach(el=> el.style.display = isAdmin ? '' : 'none');
               if (payrollLink) payrollLink.style.display = (isAdmin || isAgent) ? '' : 'none';
+              if (attendanceLink) attendanceLink.style.display = (isAdmin || isAgent) ? '' : 'none';
               if (changePasswordLink) changePasswordLink.style.display = isAgent ? '' : 'none';
             }catch(e){
               adminLinks.forEach(el=> el.style.display = 'none');
               if (payrollLink) payrollLink.style.display = 'none';
+              if (attendanceLink) attendanceLink.style.display = 'none';
               if (changePasswordLink) changePasswordLink.style.display = 'none';
             }
           }
@@ -1081,7 +1101,7 @@
           async function tryLogin(username, password){
             try{
               const base = getApiBase();
-              const res = await fetch(base + '/api/whoami', { headers: { 'Authorization': 'Basic ' + btoa(username + ':' + password) } });
+              const res = await fetch(base + '/whoami', { headers: { 'Authorization': 'Basic ' + btoa(username + ':' + password) } });
               if (!res.ok) return { error: 'invalid' };
               const data = await res.json();
               return { name: data.name || username, type: data.type };
@@ -1595,7 +1615,7 @@
                 const total = Object.values(caretakerTotals).reduce((s,v)=>s+v,0);
 
                 // render summary boxes
-                const summaryDiv = document.createElement('div'); summaryDiv.className='grid grid-cols-2 gap-4 mb-4';
+                const summaryDiv = document.createElement('div'); summaryDiv.className = 'grid grid-cols-2 gap-4 mb-4';
                 const fmt = v=> new Intl.NumberFormat(undefined,{style:'currency',currency:'PHP',maximumFractionDigits:2}).format(v);
                 const left = document.createElement('div'); left.className='rounded-lg border p-4 bg-amber-50'; left.innerHTML = `<p class="text-sm font-medium text-amber-700">Total cleaning fees (this month)</p><p class="mt-2 text-2xl font-semibold text-amber-900">${fmt(total)}</p>`;
                 const right = document.createElement('div'); right.className='rounded-lg border p-4 bg-white';
@@ -1623,6 +1643,101 @@
           });
         }
         if (caretakerClose) caretakerClose.addEventListener('click', ()=>{ hideCaretaker(); });
+        // Daily attendance panel
+        const navAttendance = document.getElementById('nav-attendance');
+        const attendancePanel = document.getElementById('attendance-panel');
+        const attendanceClose = document.getElementById('close-attendance');
+        const attendanceActions = document.getElementById('attendance-agent-actions');
+        const attendanceCheckIn = document.getElementById('attendance-check-in');
+        const attendanceCheckInMessage = document.getElementById('attendance-check-in-message');
+
+        function hideAttendance(){
+          if (attendancePanel) attendancePanel.style.display = 'none';
+          if (mainGrid) mainGrid.style.display = '';
+        }
+
+        async function loadAttendance(){
+          const msg = document.getElementById('attendance-message');
+          const container = document.getElementById('attendance-table-container');
+          if (!msg || !container) return;
+          const authHeader = getAdminAuthHeader('attendance access');
+          if (!authHeader) return;
+          msg.textContent = 'Loading attendance...';
+          container.innerHTML = '';
+          try{
+            const base = getApiBase();
+            const res = await fetchWithRetry(base + '/api/attendance', { headers: { 'Authorization': authHeader } });
+            const data = await res.json().catch(()=>({}));
+            if (!res.ok){ msg.textContent = data.detail || 'Unable to load attendance'; return; }
+            const rows = data.attendance || [];
+            msg.textContent = `Loaded ${rows.length} attendance record${rows.length === 1 ? '' : 's'}`;
+            const table = document.createElement('table');
+            table.className = 'w-full text-sm';
+            table.innerHTML = '<thead><tr class="text-left text-slate-600"><th class="p-2">Date</th><th class="p-2">Agent</th><th class="p-2">Amount</th><th class="p-2">Status</th>' + (currentActorType === 'admin' ? '<th class="p-2">Action</th>' : '') + '</tr></thead><tbody></tbody>';
+            const tbody = table.querySelector('tbody');
+            rows.slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))).forEach(row=>{
+              const tr = document.createElement('tr');
+              tr.className = 'border-t';
+              let action = '';
+              if (currentActorType === 'admin'){
+                action = `<td class="p-2"><button type="button" data-date="${escapeHTML(row.date||'')}" data-agent="${escapeHTML(row.agent_name||'')}" data-status="Approved" class="mr-1 rounded border border-emerald-300 px-2 py-1 text-xs text-emerald-700">Approve</button><button type="button" data-date="${escapeHTML(row.date||'')}" data-agent="${escapeHTML(row.agent_name||'')}" data-status="Rejected" class="rounded border border-rose-300 px-2 py-1 text-xs text-rose-700">Reject</button></td>`;
+              }
+              tr.innerHTML = `<td class="p-2">${escapeHTML(row.date||'')}</td><td class="p-2">${escapeHTML(row.agent_name||'')}</td><td class="p-2">₱${escapeHTML(row.amount||300)}</td><td class="p-2">${escapeHTML(row.status||'Pending')}</td>${action}`;
+              tbody.appendChild(tr);
+            });
+            container.appendChild(table);
+
+            if (currentActorType === 'admin'){
+              container.querySelectorAll('[data-status]').forEach(button=>{
+                button.addEventListener('click', async ()=>{
+                  const form = new FormData();
+                  form.append('attendance_rows', JSON.stringify([{date: button.dataset.date, agent_name: button.dataset.agent}]));
+                  form.append('status', button.dataset.status);
+                  try{
+                    const updateRes = await fetch(base + '/api/attendance/update_status', { method: 'POST', headers: { 'Authorization': authHeader }, body: form });
+                    const updateData = await updateRes.json().catch(()=>({}));
+                    if (!updateRes.ok){ msg.textContent = updateData.detail || 'Failed to update attendance'; return; }
+                    await loadAttendance();
+                  }catch(e){ msg.textContent = 'Network error updating attendance'; }
+                });
+              });
+            }
+            if (!rows.length) container.innerHTML = '<div class="text-sm text-slate-500 mt-2">No attendance records yet.</div>';
+          }catch(e){ msg.textContent = 'Network error loading attendance'; }
+        }
+
+        function showAttendance(){
+          if (mainGrid) mainGrid.style.display = 'none';
+          if (attendancePanel) attendancePanel.style.display = 'block';
+          if (attendanceActions) attendanceActions.style.display = currentActorType === 'admin' ? 'none' : '';
+          loadAttendance();
+        }
+
+        if (navAttendance){
+          navAttendance.addEventListener('click', (ev)=>{
+            ev.preventDefault();
+            try{ hidePayroll(); hideCaretaker(); hideAnalytics(); }catch(e){}
+            showAttendance();
+          });
+        }
+        if (attendanceClose) attendanceClose.addEventListener('click', hideAttendance);
+
+        if (attendanceCheckIn){
+          attendanceCheckIn.addEventListener('click', async ()=>{
+            const authHeader = getAdminAuthHeader('daily attendance');
+            if (!authHeader) return;
+            attendanceCheckIn.disabled = true;
+            if (attendanceCheckInMessage) attendanceCheckInMessage.textContent = 'Checking in...';
+            try{
+              const res = await fetch(getApiBase() + '/api/attendance/check_in', { method: 'POST', headers: { 'Authorization': authHeader } });
+              const data = await res.json().catch(()=>({}));
+              if (!res.ok){ if (attendanceCheckInMessage) attendanceCheckInMessage.textContent = data.detail || 'Check-in failed'; }
+              else { if (attendanceCheckInMessage) attendanceCheckInMessage.textContent = data.message || 'Checked in'; }
+              await loadAttendance();
+            }catch(e){ if (attendanceCheckInMessage) attendanceCheckInMessage.textContent = 'Network error'; }
+            finally{ attendanceCheckIn.disabled = false; }
+          });
+        }
         // analytics nav
         const navAnalytics = document.getElementById('nav-analytics');
         const analyticsPanel = document.getElementById('analytics-panel');

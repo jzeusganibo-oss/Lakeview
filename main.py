@@ -1,6 +1,6 @@
 import os
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -25,6 +25,9 @@ from services.sheets_engine import update_caretaker_ledger_status
 from services.sheets_engine import get_analytics
 from services.sheets_engine import update_booking
 from services.sheets_engine import delete_booking, cancel_booking
+from services.sheets_engine import get_attendance
+from services.sheets_engine import check_in_attendance
+from services.sheets_engine import update_attendance_status
 import json
 from typing import Optional
 
@@ -823,4 +826,66 @@ def _parking_conflict_detail(check_in: str, check_out: str, exclude_booking_id: 
     if vehicle_type == "Motorcycle":
         return f"Parking unavailable: only 3 motorcycles are allowed for {check_in} to {check_out}"
     return f"Parking unavailable for {check_in} to {check_out}"
+
+
+@app.post("/api/attendance/check_in")
+def attendance_check_in(actor: dict = Depends(get_actor)):
+    if actor.get("type") != "admin" and not actor.get("is_agent"):
+        raise HTTPException(status_code=403, detail="forbidden: admin or agent only")
+    if actor.get("type") == "admin":
+        raise HTTPException(status_code=400, detail="Only agents can submit daily check-in")
+    try:
+        agent_name = str(actor.get("name", "")).strip()
+        result = check_in_attendance(agent_name)
+        message = "Attendance already checked in for today" if result.get("already_checked_in") else "Checked in successfully — ₱300 pending approval"
+        return JSONResponse(status_code=200, content={"message": message, "attendance": result}, headers={"Access-Control-Allow-Origin": "*"})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception:
+        logger.exception("attendance_check_in failed")
+        raise HTTPException(status_code=500, detail="internal server error")
+
+
+@app.get("/api/attendance")
+def attendance(
+    actor: dict = Depends(get_actor),
+):
+    try:
+        rows = get_attendance()
+        if actor.get("type") != "admin":
+            if not actor.get("is_agent"):
+                raise HTTPException(status_code=403, detail="forbidden")
+            own_name = str(actor.get("name", "")).strip().lower()
+            rows = [row for row in rows if str(row.get("agent_name", "")).strip().lower() == own_name]
+        return JSONResponse(status_code=200, content={"attendance": rows}, headers={"Access-Control-Allow-Origin": "*"})
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("attendance list failed")
+        raise HTTPException(status_code=500, detail="internal server error")
+
+
+@app.post("/api/attendance/update_status")
+def attendance_update_status(
+    attendance_rows: str = Form(...),
+    status: str = Form(...),
+    actor: dict = Depends(get_actor),
+):
+    if actor.get("type") != "admin":
+        raise HTTPException(status_code=403, detail="forbidden: admin only")
+    status = status.strip()
+    if status not in {"Pending", "Approved", "Rejected"}:
+        raise HTTPException(status_code=400, detail="status must be Pending, Approved, or Rejected")
+    try:
+        import json
+        rows = json.loads(attendance_rows)
+        if not isinstance(rows, list):
+            raise ValueError("attendance_rows must be a JSON list")
+        updated = update_attendance_status(rows, status)
+        return JSONResponse(status_code=200, content={"updated": updated}, headers={"Access-Control-Allow-Origin": "*"})
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        logger.exception("attendance status update failed")
+        raise HTTPException(status_code=500, detail="internal server error")
 

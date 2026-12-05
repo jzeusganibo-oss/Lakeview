@@ -1313,3 +1313,110 @@ def update_caretaker_ledger_status(booking_ids: list[str], new_status: str) -> i
         return len(updates)
     except Exception:
         return 0
+
+
+def get_attendance() -> list[dict]:
+    """Return attendance rows from the Attendance worksheet."""
+    client = _get_gspread_client()
+    spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
+
+    try:
+        ws = _get_cached_worksheet(spreadsheet, "Attendance")
+    except Exception:
+        ws = spreadsheet.add_worksheet(title="Attendance", rows=1000, cols=10)
+        ws.update("A1", [["timestamp", "date", "agent_name", "amount", "status"]], value_input_option="USER_ENTERED")
+        return []
+
+    values = ws.get_all_values()
+    if not values:
+        return []
+    headers = [str(header).strip() for header in values[0]]
+    records = []
+    for row in values[1:]:
+        record = {headers[i] if i < len(headers) else f"col_{i}": (row[i] if i < len(row) else "") for i in range(len(headers))}
+        records.append(record)
+    return records
+
+
+def check_in_attendance(agent_name: str) -> dict:
+    """Record one ₱300 daily check-in for an agent; return the existing row if already checked in."""
+    from datetime import datetime
+
+    agent_name = agent_name.strip()
+    if not agent_name:
+        raise ValueError("agent_name is required")
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    client = _get_gspread_client()
+    spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
+
+    try:
+        ws = _get_cached_worksheet(spreadsheet, "Attendance")
+    except Exception:
+        ws = spreadsheet.add_worksheet(title="Attendance", rows=1000, cols=10)
+        ws.update("A1", [["timestamp", "date", "agent_name", "amount", "status"]], value_input_option="USER_ENTERED")
+
+    values = ws.get_all_values()
+    headers = [str(header).strip() for header in values[0]] if values else ["timestamp", "date", "agent_name", "amount", "status"]
+    date_idx = headers.index("date") if "date" in headers else 1
+    agent_idx = headers.index("agent_name") if "agent_name" in headers else 2
+    status_idx = headers.index("status") if "status" in headers else 4
+    amount_idx = headers.index("amount") if "amount" in headers else 3
+
+    for row in values[1:] if values else []:
+        if len(row) > date_idx and len(row) > agent_idx:
+            if str(row[date_idx]).strip() == today and str(row[agent_idx]).strip().lower() == agent_name.lower():
+                return {
+                    "date": today,
+                    "agent_name": agent_name,
+                    "amount": row[amount_idx] if len(row) > amount_idx else 300,
+                    "status": row[status_idx] if len(row) > status_idx else "Pending",
+                    "already_checked_in": True,
+                }
+
+    timestamp = datetime.now().isoformat(timespec="seconds")
+    row = [timestamp, today, agent_name, 300, "Pending"]
+    ws.append_row(row, value_input_option="USER_ENTERED")
+    return {"timestamp": timestamp, "date": today, "agent_name": agent_name, "amount": 300, "status": "Pending", "already_checked_in": False}
+
+
+def update_attendance_status(rows: list[dict], new_status: str) -> int:
+    """Update attendance rows by date and agent name. Admin only is enforced by the API."""
+    if new_status not in {"Pending", "Approved", "Rejected"}:
+        return 0
+
+    client = _get_gspread_client()
+    spreadsheet_name = os.getenv("SPREADSHEET_NAME", "Tagaytay_Lakeview_Staycation_Accounting_2026")
+    spreadsheet = _resolve_spreadsheet(client, spreadsheet_name)
+    try:
+        ws = _get_cached_worksheet(spreadsheet, "Attendance")
+    except Exception:
+        return 0
+
+    values = ws.get_all_values()
+    if not values:
+        return 0
+    headers = [str(header).strip() for header in values[0]]
+    if not {"date", "agent_name", "status"}.issubset(set(headers)):
+        return 0
+
+    date_idx = headers.index("date")
+    agent_idx = headers.index("agent_name")
+    status_idx = headers.index("status")
+    wanted = {(str(row.get("date", "")).strip(), str(row.get("agent_name", "")).strip().lower()) for row in rows}
+
+    updates = []
+    count = 0
+    for i, row in enumerate(values[1:], start=2):
+        if len(row) <= max(date_idx, agent_idx):
+            continue
+        key = (str(row[date_idx]).strip(), str(row[agent_idx]).strip().lower())
+        if key in wanted:
+            updates.append({"range": gspread.utils.rowcol_to_a1(i, status_idx + 1), "values": [[new_status]]})
+            count += 1
+
+    if updates:
+        ws.batch_update(updates, value_input_option="USER_ENTERED")
+    return count
