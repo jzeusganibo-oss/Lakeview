@@ -271,6 +271,11 @@
             <div id="payroll-message" class="mt-3 text-sm text-slate-600"></div>
             <div id="payroll-table-container" class="mt-3 overflow-auto"></div>
 
+            <div class="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
+              <p class="text-sm font-medium text-slate-700">Daily Attendance</p>
+              <button id="payroll-attendance-check-in" type="button" class="mt-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white">Check In — ₱300 for today</button>
+              <div id="payroll-attendance-message" class="mt-2 text-sm text-slate-600"></div>
+            </div>
      </div>
         </div>
         <div id="caretaker-ledger-panel" style="display:none; margin-top:12px;">
@@ -524,6 +529,25 @@
       const navAnalytics=document.getElementById('nav-analytics');
       if(navAnalytics)navAnalytics.addEventListener('click',function(event){event.preventDefault();showMainPanel('analytics-panel')});
       ['close-payroll','close-caretaker','close-analytics'].forEach(function(id){const close=document.getElementById(id);if(close)close.addEventListener('click',function(){showMainPanel('')})});
+
+      const attendanceCheckIn=document.getElementById('payroll-attendance-check-in');
+      const attendanceMessage=document.getElementById('payroll-attendance-message');
+      if(attendanceCheckIn){
+        attendanceCheckIn.addEventListener('click',function(){
+          let credentials=null;
+          try{credentials=JSON.parse(sessionStorage.getItem('lakeview_auth')||'null')}catch(error){credentials=null}
+          if(!credentials){if(attendanceMessage)attendanceMessage.textContent='Please log in again.';return}
+          attendanceCheckIn.disabled=true;
+          if(attendanceMessage)attendanceMessage.textContent='Checking in...';
+          fetch(API_BASE+'/api/attendance/check_in',{method:'POST',headers:{'Authorization':'Basic '+btoa(credentials.username+':'+credentials.password)}})
+            .then(function(response){return response.json().catch(function(){return{}}).then(function(data){return {response:response,data:data}})})
+            .then(function(result){
+              if(attendanceMessage)attendanceMessage.textContent=!result.response.ok?(result.data.detail||'Check-in failed'):(result.data.message||'Checked in successfully');
+            })
+            .catch(function(){if(attendanceMessage)attendanceMessage.textContent='Network error';})
+            .then(function(){attendanceCheckIn.disabled=false});
+        });
+      }
     </script>
   </body>
 </html>
