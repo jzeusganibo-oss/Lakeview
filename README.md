@@ -57,3 +57,7 @@ Do not set `GOOGLE_APPLICATION_CREDENTIALS` to `/etc/secrets/...` unless that se
 
 # Lakeview
 # Lakeview
+
+## Agent logins on Render
+
+Set `AGENT_ACCOUNTS` to a JSON object with username, password, and display name for each agent. Do not commit passwords or `agents.json` to Git.

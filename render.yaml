@@ -16,3 +16,5 @@ services:
         sync: false
       - key: GOOGLE_APPLICATION_CREDENTIALS
         sync: false
+      - key: AGENT_ACCOUNTS
+        sync: false

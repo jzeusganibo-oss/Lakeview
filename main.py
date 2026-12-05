@@ -121,11 +121,16 @@ def _load_employee_keys() -> dict:
 
 
 def _load_agents() -> dict:
-    """Load booking-agent login credentials from agents.json.
+    """Load booking-agent login credentials from AGENT_ACCOUNTS or agents.json."""
+    env_json = os.getenv("AGENT_ACCOUNTS")
+    if env_json:
+        try:
+            parsed = json.loads(env_json)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            logger.exception("failed parsing AGENT_ACCOUNTS")
 
-    File format (agents.json): {"username": {"password": "...", "name": "Display Name"}}
-    Agents can create/view bookings but are never treated as admin.
-    """
     agents = {}
     try:
         path = os.path.join(Path(__file__).resolve().parent, 'agents.json')
