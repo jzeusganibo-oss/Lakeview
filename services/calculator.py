@@ -16,7 +16,7 @@ def process_booking(data: dict) -> dict:
 
     agent_name = data.get("agent_name")
     agent_commission = 0.0
-    if agent_name:
+    if agent_name and str(agent_name).strip().lower() != "admin":
         agent_commission += 100.0
         if parking_fee > 0:
             agent_commission += 50.0

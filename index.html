@@ -1512,7 +1512,7 @@
                     const checkboxCell = isAdminUser
                       ? `<td class="p-2">${r.booking_id ? `<input type="checkbox" class="payroll-row-checkbox" value="${escapeHTML(r.booking_id)}" />` : ''}</td>`
                       : '';
-                    tr.innerHTML = `${checkboxCell}<td class="p-2">${escapeHTML(r.unit_id||'')}</td><td class="p-2">${escapeHTML(r.check_in||'')}</td><td class="p-2">${escapeHTML(r.check_out||'')}</td><td class="p-2">${escapeHTML(r.agent_name||'')}</td><td class="p-2">${escapeHTML(r.agent_commission||'')}</td><td class="p-2">${escapeHTML(r.status||'')}</td>`;
+                    tr.innerHTML = `${checkboxCell}<td class="p-2">${escapeHTML(r.unit_id||'')}</td><td class="p-2">${escapeHTML(r.check_in||'')}</td><td class="p-2">${escapeHTML(r.check_out||'')}</td><td class="p-2">${escapeHTML(r.agent_name||'')}</td><td class="p-2">₱${escapeHTML(r.agent_commission||0)}</td><td class="p-2">${escapeHTML(r.status||'')}</td>`;
                     tbody.appendChild(tr);
                   });
                   table.appendChild(tbody); tableSection.appendChild(table);
@@ -1660,7 +1660,7 @@
           const msg = document.getElementById('attendance-message');
           const container = document.getElementById('attendance-table-container');
           if (!msg || !container) return;
-          const authHeader = getAdminAuthHeader('attendance access');
+          const authHeader = getAdminAuthHeader('daily attendance');
           if (!authHeader) return;
           msg.textContent = 'Loading attendance...';
           container.innerHTML = '';

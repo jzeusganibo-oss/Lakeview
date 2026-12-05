@@ -1114,29 +1114,26 @@ def get_agent_payroll() -> list[dict]:
     try:
         ws = _get_cached_worksheet(spreadsheet, "Agent Payroll")
     except Exception:
-        # ensure worksheet exists and return empty list
         try:
             ws = spreadsheet.add_worksheet(title="Agent Payroll", rows=1000, cols=20)
             ws.update("A1", [["timestamp", "booking_id", "agent_name", "agent_commission", "status"]], value_input_option="USER_ENTERED")
-            return []
         except Exception:
-            return []
+            ws = None
 
     records = []
-    try:
-        values = ws.get_all_values()
-        if not values or len(values) == 0:
-            return []
-        headers = [c.strip() for c in values[0]]
-        data_rows = values[1:]
-        for row in data_rows:
-            record = {headers[i] if i < len(headers) else f"col_{i}": (row[i] if i < len(row) else "") for i in range(len(headers))}
-            # admin-made bookings aren't an agent's commission, so keep them out of payroll
-            if str(record.get("agent_name", "")).strip().lower() == "admin":
-                continue
-            records.append(record)
-    except Exception:
-        return []
+    if ws is not None:
+        try:
+            values = ws.get_all_values()
+            if values:
+                headers = [c.strip() for c in values[0]]
+                data_rows = values[1:] if len(values) > 1 else []
+                for row in data_rows:
+                    record = {headers[i] if i < len(headers) else f"col_{i}": (row[i] if i < len(row) else "") for i in range(len(headers))}
+                    if str(record.get("agent_name", "")).strip().lower() == "admin":
+                        continue
+                    records.append(record)
+        except Exception:
+            records = []
 
     try:
         bookings = get_all_bookings()
@@ -1148,6 +1145,28 @@ def get_agent_payroll() -> list[dict]:
         record["unit_id"] = booking.get("unit_id", "")
         record["check_in"] = booking.get("check_in", "")
         record["check_out"] = booking.get("check_out", "")
+
+    try:
+        attendance_records = get_attendance()
+        for attendance in attendance_records:
+            if str(attendance.get("status", "")).strip().lower() != "approved":
+                continue
+            date = str(attendance.get("date", "")).strip()
+            agent_name = str(attendance.get("agent_name", "")).strip()
+            if not date or not agent_name:
+                continue
+            records.append({
+                "timestamp": attendance.get("timestamp", ""),
+                "booking_id": "",
+                "unit_id": "Daily Attendance",
+                "check_in": date,
+                "check_out": date,
+                "agent_name": agent_name,
+                "agent_commission": 300,
+                "status": "Sent",
+            })
+    except Exception:
+        logger.exception("failed adding approved attendance to agent payroll")
 
     return records
 
