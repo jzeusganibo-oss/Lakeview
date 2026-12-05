@@ -271,12 +271,7 @@
             <div id="payroll-message" class="mt-3 text-sm text-slate-600"></div>
             <div id="payroll-table-container" class="mt-3 overflow-auto"></div>
 
-            <div class="mb-4 rounded-lg border border-slate-200 bg-slate-50 p-3">
-              <p class="text-sm font-medium text-slate-700">Daily Attendance</p>
-              <button id="payroll-attendance-check-in" type="button" class="mt-2 rounded-lg bg-emerald-600 px-3 py-2 text-sm font-semibold text-white">Check In — ₱300 for today</button>
-              <div id="payroll-attendance-message" class="mt-2 text-sm text-slate-500"></div>
-            </div>
-          </div>
+     </div>
         </div>
         <div id="caretaker-ledger-panel" style="display:none; margin-top:12px;">
           <div class="card">
@@ -1548,71 +1543,6 @@
                 statusFilter.addEventListener('change', renderPayrollTable);
                 renderPayrollTable();
 
-                const attendanceMsg = document.getElementById('payroll-attendance-message');
-                async function refreshPayrollAttendance(){
-                  if (!attendanceMsg) return;
-                  try{
-                    const attendanceRes = await fetchWithRetry(base + '/api/attendance', { headers: { 'Authorization': authHeader } });
-                    const attendanceData = await attendanceRes.json().catch(()=>({}));
-                    if (!attendanceRes.ok){ attendanceMsg.textContent = attendanceData.detail || 'Unable to load attendance'; return; }
-                    const attendanceRows = attendanceData.attendance || [];
-                    if (currentActorType === 'admin'){
-                      attendanceMsg.textContent = `${attendanceRows.length} attendance record${attendanceRows.length === 1 ? '' : 's'}`;
-                    }else{
-                      const ownRow = attendanceRows.find(row=>String(row.agent_name||'').toLowerCase() === String(currentActorName||'').toLowerCase());
-                      attendanceMsg.textContent = ownRow ? `Today: ${ownRow.status || 'Pending'} — ₱${ownRow.amount || 300}` : 'No check-in recorded today';
-                    }
-
-                    if (currentActorType === 'admin'){
-                      let attendanceList = document.getElementById('payroll-attendance-list');
-                      if (!attendanceList){
-                        attendanceList = document.createElement('div');
-                        attendanceList.id = 'payroll-attendance-list';
-                        attendanceList.className = 'mt-2 overflow-auto';
-                        attendanceMsg.insertAdjacentElement('afterend', attendanceList);
-                      }
-                      attendanceList.innerHTML = '';
-                      if (!attendanceRows.length){ attendanceList.textContent = 'No attendance records yet.'; return; }
-                      const table = document.createElement('table');
-                      table.className = 'w-full text-sm';
-                      table.innerHTML = '<thead><tr class="text-left text-slate-600"><th class="p-2">Date</th><th class="p-2">Agent</th><th class="p-2">Amount</th><th class="p-2">Status</th><th class="p-2">Action</th></tr></thead><tbody></tbody>';
-                      const tbody = table.querySelector('tbody');
-                      attendanceRows.slice().sort((a,b)=>String(b.date||'').localeCompare(String(a.date||''))).forEach(row=>{
-                        const tr = document.createElement('tr'); tr.className='border-t';
-                        tr.innerHTML = `<td class="p-2">${escapeHTML(row.date||'')}</td><td class="p-2">${escapeHTML(row.agent_name||'')}</td><td class="p-2">₱${escapeHTML(row.amount||300)}</td><td class="p-2">${escapeHTML(row.status||'Pending')}</td><td class="p-2"><button type="button" data-attendance-date="${escapeHTML(row.date||'')}" data-attendance-agent="${escapeHTML(row.agent_name||'')}" data-attendance-status="Approved" class="mr-1 rounded border border-emerald-300 px-2 py-1 text-xs text-emerald-700">Approve</button><button type="button" data-attendance-date="${escapeHTML(row.date||'')}" data-attendance-agent="${escapeHTML(row.agent_name||'')}" data-attendance-status="Rejected" class="rounded border border-rose-300 px-2 py-1 text-xs text-rose-700">Reject</button></td>`;
-                        tbody.appendChild(tr);
-                      });
-                      attendanceList.appendChild(table);
-                      attendanceList.querySelectorAll('[data-attendance-status]').forEach(button=>{
-                        button.addEventListener('click', async ()=>{
-                          const form = new FormData();
-                          form.append('attendance_rows', JSON.stringify([{date:button.dataset.attendanceDate, agent_name:button.dataset.attendanceAgent}]));
-                          form.append('status', button.dataset.attendanceStatus);
-                          const updateRes = await fetch(base + '/api/attendance/update_status', { method:'POST', headers:{'Authorization':authHeader}, body:form });
-                          if (!updateRes.ok){ attendanceMsg.textContent='Failed to update attendance'; return; }
-                          navPayroll.click();
-                        });
-                      });
-                    }
-                  }catch(e){ attendanceMsg.textContent='Network error loading attendance'; }
-                }
-                refreshPayrollAttendance();
-
-                const checkInButton = document.getElementById('payroll-attendance-check-in');
-                if (checkInButton){
-                  checkInButton.style.display = currentActorType === 'admin' ? 'none' : '';
-                  checkInButton.addEventListener('click', async ()=>{
-                    checkInButton.disabled=true;
-                    try{
-                      const res = await fetch(base + '/api/attendance/check_in', { method:'POST', headers:{'Authorization':authHeader} });
-                      const data = await res.json().catch(()=>({}));
-                      attendanceMsg.textContent = !res.ok ? (data.detail || 'Check-in failed') : (data.message || 'Checked in');
-                      await refreshPayrollAttendance();
-                    }catch(e){ attendanceMsg.textContent='Network error'; }
-                    finally{ checkInButton.disabled=false; }
-                  });
-                }
-          }
         }
         if (payrollClose) payrollClose.addEventListener('click', ()=>{ hidePayroll(); });
 
